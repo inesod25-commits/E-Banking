@@ -1,6 +1,6 @@
 # E-Banking
 
-Banque en ligne en Java RMI, avec une interface graphique Swing et une base MySQL sous WAMP.
+Banque en ligne en Java RMI, avec une interface graphique Swing (style « coffre-fort ») et une base MySQL sous WAMP.
 
 ## Ce qu'il faut
 
@@ -12,7 +12,7 @@ Banque en ligne en Java RMI, avec une interface graphique Swing et une base MySQ
 1. Ouvrez phpMyAdmin : http://localhost/phpmyadmin
 2. Cliquez sur l'onglet **Importer**, choisissez le fichier `sql/banque.sql`, puis **Exécuter**.
 
-La base `ebanking` est créée avec 2 comptes de test (mot de passe : `banque123`) :
+La base `ebanking` est créée avec 2 comptes de test (mot de passe : `Banque@2026!`) :
 
 | Numéro de compte | Client        | Age    |
 |------------------|---------------|--------|
@@ -33,7 +33,7 @@ Ou bien, étape par étape :
 
 1. Clic droit sur **Serveur.java > Run File**. Attendez le message « Serveur E-Banking prêt sur le port 1099 ».
 2. Clic droit sur **Client.java > Run File** : la fenêtre de connexion s'ouvre.
-3. (Bonus) Clic droit sur **Banquier.java > Run File** : l'espace du banquier, qui lit les messages des clients, leur répond et débloque les cartes.
+3. (Bonus) Clic droit sur **Banquier.java > Run File** : l'espace du banquier, qui lit les messages des clients, leur répond et débloque les cartes. Identifiant `banquier`, mot de passe `Guichet#2026`.
 
 Vous pouvez lancer plusieurs clients en même temps.
 
@@ -62,8 +62,19 @@ Vous pouvez lancer plusieurs clients en même temps.
 - Montant d'une échéance = montant ÷ nombre d'échéances, ce qui ne dépasse donc jamais 30 % du salaire.
 - A chaque paiement, il reste une échéance de moins et le reste à payer diminue.
 
+## Sécurité
+
+- **Mot de passe** : 12 caractères minimum, avec au moins une majuscule, un chiffre et un caractère spécial. La règle est vérifiée par le serveur (`verifierMotDePasse`).
+- **Empreinte avec sel** : le mot de passe n'est jamais enregistré. On stocke `iterations:sel:empreinte`, calculé avec PBKDF2-HMAC-SHA256 (600 000 itérations) et un sel aléatoire différent pour chaque client. Deux clients avec le même mot de passe ont donc deux empreintes différentes.
+- **Jeton de session** : à la connexion, le serveur donne un jeton aléatoire de 32 octets. Toutes les actions envoient ce jeton, et le serveur retrouve lui-même le compte : un client ne peut agir que sur le sien. Le jeton expire après 30 minutes sans activité et disparaît à la déconnexion.
+- **Banquier** : il a son propre identifiant et mot de passe. Les actions du banquier (lire tous les messages, débloquer une carte) sont refusées aux clients.
+- **Contre les attaques par essais** : 3 mauvais mots de passe bloquent le compte 5 minutes ; 10 connexions et 3 créations de compte par minute au maximum depuis un même ordinateur.
+- **Réseau** : le serveur RMI n'écoute que sur ce PC (`localhost`) et un filtre de désérialisation n'accepte que les classes de Java et du projet.
+- **Base de données** : requêtes préparées (pas d'injection SQL), transactions pour les virements. Les accès MySQL peuvent être donnés par les variables `EBANKING_DB_URL`, `EBANKING_DB_USER` et `EBANKING_DB_PASSWORD`.
+- **Journal** : le serveur affiche les événements de sécurité (connexions, refus, blocages) sans jamais écrire de mot de passe ni de jeton.
+
 ## Si ça ne marche pas
 
 - « Le serveur ne répond pas » : lancez d'abord `Serveur.java`.
 - « Problème avec la base de données » : WAMP n'est pas démarré, ou le fichier `banque.sql` n'a pas été importé.
-- Votre MySQL a un mot de passe : changez `PASSWORD` dans `BanqueDAO.java`.
+- Votre MySQL a un mot de passe : définissez les variables d'environnement `EBANKING_DB_USER` et `EBANKING_DB_PASSWORD` avant de lancer le serveur.
