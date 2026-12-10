@@ -100,7 +100,7 @@ class PageAccueil extends FenetreBanque.Page {
         infos.setText(Format.numero(c.numero) + "  ·  " + c.nomComplet().toUpperCase() + "  ·  ");
         listeHisto.removeAll();
         try {
-            List<Operation> ops = f.banque.historique(f.numero);
+            List<Operation> ops = f.banque.historique(f.jeton);
             double entrees = 0;
             for (Operation op : ops) {
                 if (YearMonth.from(op.date).equals(YearMonth.now()) && !op.estUneSortie()) entrees += op.montant;
@@ -267,7 +267,7 @@ class PageOperation extends FenetreBanque.Page {
     private void valider() {
         try {
             double m = Format.lireMontant(montant.getText());
-            double nouveau = verser ? f.banque.verser(f.numero, m) : f.banque.retirer(f.numero, m);
+            double nouveau = verser ? f.banque.verser(f.jeton, m) : f.banque.retirer(f.jeton, m);
             Theme.info(this, (verser ? "Versement" : "Retrait") + " de " + Format.argent(m)
                     + " effectué.\nNouveau solde : " + Format.argent(nouveau));
             montant.setText("");
@@ -282,7 +282,7 @@ class PageOperation extends FenetreBanque.Page {
         soldeActuel.setText(Format.argent(f.compte.solde));
         derniers.removeAll();
         try {
-            List<Operation> ops = f.banque.historique(f.numero);
+            List<Operation> ops = f.banque.historique(f.jeton);
             int n = 0;
             for (Operation op : ops) {
                 if (!op.type.equals("VERSEMENT") && !op.type.equals("RETRAIT")) continue;
@@ -435,7 +435,7 @@ class PageVirement extends FenetreBanque.Page {
         try {
             String n = numero.getText().replaceAll("\\s", "");
             if (n.equals(f.numero)) throw new BanqueException("C'est votre propre numéro de compte.");
-            nomDestinataire = f.banque.nomDuTitulaire(n);
+            nomDestinataire = f.banque.nomDuTitulaire(f.jeton, n);
             destinataire = n;
             etape = 2;
             miseAJour();
@@ -465,7 +465,7 @@ class PageVirement extends FenetreBanque.Page {
             int ok = JOptionPane.showConfirmDialog(this, "Envoyer " + Format.argent(m) + " à " + nomDestinataire + " ?",
                     "Confirmer le virement", JOptionPane.YES_NO_OPTION);
             if (ok != JOptionPane.YES_OPTION) return;
-            double solde = f.banque.virement(f.numero, destinataire, m);
+            double solde = f.banque.virement(f.jeton, destinataire, m);
             Theme.info(this, "Virement effectué !\n" + Format.argent(m) + " envoyés à " + nomDestinataire
                     + ".\nNouveau solde : " + Format.argent(solde));
             numero.setText("");
@@ -605,7 +605,7 @@ class PageHistorique extends FenetreBanque.Page {
 
         modele.setRowCount(0);
         try {
-            List<Operation> ops = f.banque.historique(f.numero);
+            List<Operation> ops = f.banque.historique(f.jeton);
             for (Operation op : ops) {
                 String montant = Format.nombre(op.montant);
                 modele.addRow(new Object[]{
@@ -705,11 +705,11 @@ class PageCredit extends FenetreBanque.Page {
         accepter.setVisible(false);
         try {
             double m = Format.lireMontant(montant.getText());
-            boolean ok = f.banque.creditAccorde(f.numero, m);
+            boolean ok = f.banque.creditAccorde(f.jeton, m);
             JPanel boite = Theme.colonne();
             boite.setOpaque(true);
             if (ok) {
-                int n = f.banque.nombreEcheances(f.numero);
+                int n = f.banque.nombreEcheances(f.jeton);
                 double echeance = BanqueImpl.mensualite(m, n);
                 boite.setBackground(new Color(0xEAF2EC));
                 boite.setBorder(BorderFactory.createCompoundBorder(
@@ -726,7 +726,7 @@ class PageCredit extends FenetreBanque.Page {
                         BorderFactory.createLineBorder(Theme.ROUGE, 2), new EmptyBorder(14, 16, 14, 16)));
                 boite.add(Theme.texte("Crédit refusé", 17, Font.BOLD, Theme.ROUGE));
                 boite.add(Theme.espace(6));
-                double max = f.banque.creditMaximum(f.numero);
+                double max = f.banque.creditMaximum(f.jeton);
                 boite.add(Theme.texte(max > 0
                         ? "Le maximum que vous pouvez emprunter est " + Format.argent(max) + "."
                         : "Vous n'avez pas droit au crédit.", 14, Font.PLAIN, Theme.TEXTE));
@@ -742,7 +742,7 @@ class PageCredit extends FenetreBanque.Page {
 
     private void accepter() {
         try {
-            Credit cr = f.banque.accepterCredit(f.numero, montantVerifie);
+            Credit cr = f.banque.accepterCredit(f.jeton, montantVerifie);
             Theme.info(this, "Votre crédit de " + Format.argent(cr.montant) + " est accordé.\n"
                     + "L'argent a été versé sur votre compte.\n\n"
                     + cr.nbEcheances + " échéances de " + Format.argent(cr.mensualite) + ".");
@@ -755,7 +755,7 @@ class PageCredit extends FenetreBanque.Page {
 
     private void payer() {
         try {
-            Credit cr = f.banque.payerEcheance(f.numero);
+            Credit cr = f.banque.payerEcheance(f.jeton);
             Theme.info(this, cr == null ? "Dernière échéance payée : votre crédit est entièrement remboursé !"
                     : "Echéance payée. Il reste " + cr.echeancesRestantes + " échéances ("
                     + Format.argent(cr.resteAPayer) + ").");
@@ -771,14 +771,14 @@ class PageCredit extends FenetreBanque.Page {
         accepter.setVisible(false);
         enCours.removeAll();
         try {
-            double max = f.banque.creditMaximum(f.numero);
-            Credit cr = f.banque.creditEnCours(f.numero);
+            double max = f.banque.creditMaximum(f.jeton);
+            Credit cr = f.banque.creditEnCours(f.jeton);
             if (max <= 0) {
                 maximum.setText("0,00 DA");
                 sousMaximum.setText("Désolé, le crédit est réservé aux clients de moins de " + BanqueImpl.AGE_MAX_CREDIT + " ans.");
             } else {
                 maximum.setText(Format.argent(max));
-                sousMaximum.setText("Remboursable en " + f.banque.nombreEcheances(f.numero) + " échéances mensuelles.");
+                sousMaximum.setText("Remboursable en " + f.banque.nombreEcheances(f.jeton) + " échéances mensuelles.");
             }
             formulaire.setVisible(max > 0 && cr == null);
             if (cr != null) {
@@ -1040,7 +1040,7 @@ class PageAide extends FenetreBanque.Page {
 
     private void envoyer() {
         try {
-            f.banque.envoyerMessage(f.numero, "CLIENT", saisie.getText());
+            f.banque.envoyerMessage(f.jeton, saisie.getText());
             saisie.setText("");
             actualiser();
         } catch (Exception e) {
@@ -1055,7 +1055,7 @@ class PageAide extends FenetreBanque.Page {
                 "Bloquer ma carte", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
         if (ok != JOptionPane.YES_OPTION) return;
         try {
-            f.banque.bloquerCarte(f.numero, true);
+            f.banque.bloquerCarte(f.jeton);
             Theme.info(this, "Votre carte est bloquée.");
             f.apresOperation();
         } catch (Exception e) {
@@ -1068,7 +1068,7 @@ class PageAide extends FenetreBanque.Page {
         // conversation : bulles a droite pr le clt, a gauche pr la banque
         conversation.removeAll();
         try {
-            List<Message> msgs = f.banque.messages(f.numero);
+            List<Message> msgs = f.banque.messages(f.jeton);
             if (msgs.isEmpty())
                 conversation.add(Theme.texte("Aucun message. Posez votre question ci-dessous.", 14, Font.PLAIN, Theme.GRIS));
             for (Message m : msgs) conversation.add(bulle(m));
@@ -1102,7 +1102,7 @@ class PageAide extends FenetreBanque.Page {
         carte.add(Theme.etiquette("Nous contacter"));
         carte.add(Theme.espace(8));
         carte.add(Theme.ligne("Téléphone", "021 00 00 00", true));
-        carte.add(Theme.ligne("E-mail", "contact@banque-sid.dz", true));
+        carte.add(Theme.ligne("E-mail", "contact@e-banking.dz", true));
         carte.add(Theme.ligne("Horaires", "8h – 17h", true));
 
         revalidate();
