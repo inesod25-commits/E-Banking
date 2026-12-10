@@ -4,7 +4,6 @@ import banque.Modeles.*;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import java.awt.*;
-import java.rmi.Naming;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -166,7 +165,8 @@ public class Banquier extends JFrame {
             Theme.appliquer();
             BanqueInterface banque;
             try {
-                banque = (BanqueInterface) Naming.lookup("rmi://localhost:1099/banque");
+                Chiffrement.preparer();
+                banque = Serveur.trouver();   // echanges chiffres (TLS 1.3)
             } catch (Exception e) {
                 JOptionPane.showMessageDialog(null, "Le serveur ne répond pas. Lancez d'abord Serveur.java.");
                 return;
