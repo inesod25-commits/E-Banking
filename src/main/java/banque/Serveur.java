@@ -1,23 +1,32 @@
 package banque;
 
 import banque.Modeles.*;
-import java.nio.charset.StandardCharsets;
+import java.io.ObjectInputFilter;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.rmi.Naming;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
+import java.rmi.server.RMIServerSocketFactory;
+import java.rmi.server.RemoteServer;
+import java.rmi.server.ServerNotActiveException;
 import java.rmi.server.UnicastRemoteObject;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.security.spec.InvalidKeySpecException;
 import java.sql.*;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
 /**
  * Etape 3 du TP RMI : le srv.
@@ -28,10 +37,27 @@ import java.util.Random;
  */
 public class Serveur {
 
+    /** Le srv n'accepte que les connexions venant de ce PC (localhost). */
+    static final RMIServerSocketFactory SEULEMENT_CE_PC =
+            port -> new ServerSocket(port, 50, InetAddress.getLoopbackAddress());
+
+    /**
+     * Filtre de deserialisation : RMI ne recree que les classes de Java et du projet.
+     * Un pirate ne peut pas envoyer un objet piege d'une autre bibliotheque.
+     */
+    static void filtrerDeserialisation() {
+        if (ObjectInputFilter.Config.getSerialFilter() == null)
+            ObjectInputFilter.Config.setSerialFilter(ObjectInputFilter.Config.createFilter(
+                    "maxdepth=20;maxrefs=10000;maxbytes=1000000;"
+                            + "banque.**;java.lang.**;java.util.**;java.time.**;java.math.**;"
+                            + "java.rmi.**;sun.rmi.**;jdk.proxy*;com.sun.proxy.*;!*"));
+    }
+
     public static void main(String[] args) {
         try {
+            filtrerDeserialisation();
             BanqueImpl banque = new BanqueImpl();
-            LocateRegistry.createRegistry(1099);
+            LocateRegistry.createRegistry(1099, null, SEULEMENT_CE_PC);
             Naming.rebind("rmi://localhost:1099/banque", banque);
             System.out.println("Serveur E-Banking prêt sur le port 1099.");
         } catch (Exception e) {
@@ -55,19 +81,41 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     public static final int ECHEANCES_MAX = 360;     // 30 ans max (360 mois)
     public static final double PART_DU_SALAIRE = 0.30; // une ech <= 30 % du salaire
 
-    private static final int ESSAIS_MAX = 3;          // 3 mdp faux -> cpt bloque 5 min
+    // Securite
+    private static final int ESSAIS_MAX = 3;                       // 3 mdp faux -> cpt bloque 5 min
+    private static final long BLOCAGE = 5 * 60 * 1000;             // 5 min
+    private static final long DUREE_SESSION = 30 * 60 * 1000;      // jeton valable 30 min sans activite
+    private static final int CREATIONS_PAR_MINUTE = 3;             // par ordinateur
+    private static final int CONNEXIONS_PAR_MINUTE = 10;           // par ordinateur
+    static final int ITERATIONS = 600_000;                         // PBKDF2 : plus c'est grand, plus c'est lent a casser
+
+    private static final SecureRandom ALEA = new SecureRandom();   // vrai hasard pr les jetons, sels et nums
 
     private final BanqueDAO dao;
-    private final Random hasard = new Random();
     private final Map<String, Integer> erreurs = new HashMap<>();
     private final Map<String, Long> bloqueJusqua = new HashMap<>();
+    private final Map<String, Session> sessions = new HashMap<>();
+    private final Map<String, long[]> compteurs = new HashMap<>();  // limite de reqs : {debut de la minute, nb}
+
+    /** Une session ouverte : a qui appartient le jeton. */
+    private static class Session {
+        final String numero;        // num de cpt, ou identifiant du banquier
+        final boolean banquier;
+        long derniereAction;
+
+        Session(String numero, boolean banquier) {
+            this.numero = numero;
+            this.banquier = banquier;
+            this.derniereAction = System.currentTimeMillis();
+        }
+    }
 
     public BanqueImpl() throws RemoteException {
         this(new BanqueDAO());
     }
 
     public BanqueImpl(BanqueDAO dao) throws RemoteException {
-        super();
+        super(0, null, Serveur.SEULEMENT_CE_PC);   // le srv n'ecoute que sur ce PC (localhost)
         this.dao = dao;
     }
 
@@ -77,20 +125,31 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     public synchronized String creerCompte(String nom, String prenom, LocalDate dateNaissance, String telephone,
                                            String email, double salaire, double depotInitial, String motDePasse)
             throws BanqueException {
-        if (nom == null || nom.trim().isEmpty() || prenom == null || prenom.trim().isEmpty())
-            throw new BanqueException("Le nom et le prénom sont obligatoires.");
+        nom = verifierNom(nom, "Le nom");
+        prenom = verifierNom(prenom, "Le prénom");
         if (dateNaissance == null || !dateNaissance.isBefore(LocalDate.now().minusYears(18)))
             throw new BanqueException("Il faut avoir au moins 18 ans pour ouvrir un compte.");
-        if (salaire < 0) throw new BanqueException("Le salaire ne peut pas être négatif.");
-        if (depotInitial < 0) throw new BanqueException("Le premier versement ne peut pas être négatif.");
-        if (motDePasse == null || motDePasse.length() < 6)
-            throw new BanqueException("Le mot de passe doit contenir au moins 6 caractères.");
+        if (dateNaissance.isBefore(LocalDate.now().minusYears(120)))
+            throw new BanqueException("Date de naissance invalide.");
+        telephone = telephone == null ? "" : telephone.trim();
+        if (!telephone.matches("[0-9 +]{0,20}"))
+            throw new BanqueException("Le téléphone ne doit contenir que des chiffres.");
+        email = email == null ? "" : email.trim();
+        if (!email.isEmpty() && (email.length() > 80 || !email.matches("[^@\\s]+@[^@\\s]+\\.[^@\\s]+")))
+            throw new BanqueException("L'adresse e-mail n'est pas valide.");
+        if (!Double.isFinite(salaire) || salaire < 0 || salaire > 100_000_000)
+            throw new BanqueException("Le salaire n'est pas valide.");
+        if (!Double.isFinite(depotInitial) || depotInitial < 0 || depotInitial > 100_000_000)
+            throw new BanqueException("Le premier versement n'est pas valide.");
+        verifierMotDePasse(motDePasse);
+        limiter("creation:" + machine(), CREATIONS_PAR_MINUTE,
+                "Trop de comptes créés depuis cet ordinateur. Réessayez dans une minute.");
 
         try {
             Compte c = new Compte();
             c.numero = nouveauNumero();
-            c.nom = nom.trim();
-            c.prenom = prenom.trim();
+            c.nom = nom;
+            c.prenom = prenom;
             c.dateNaissance = dateNaissance;
             c.telephone = telephone;
             c.email = email;
@@ -98,29 +157,45 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
             c.solde = depotInitial;
             c.dateOuverture = LocalDate.now();
             dao.creer(c, hacher(motDePasse));
-            System.out.println("Nouveau compte : " + c.numero + " (" + c.nomComplet() + ")");
+            journal("nouveau compte " + masquer(c.numero));
             return c.numero;
         } catch (SQLException e) {
             throw erreurBase(e);
         }
     }
 
-    /** Numero unique de 14 chiffres : on tire au hasard jusqu'a en trouver un libre. */
+    /** Num unique de 14 chiffres : on tire au hasard jusqu'a en trouver un libre. */
     private String nouveauNumero() throws SQLException {
         String numero;
         do {
             StringBuilder sb = new StringBuilder();
-            sb.append(1 + hasard.nextInt(9));               // pas de 0 au debut
-            for (int i = 1; i < 14; i++) sb.append(hasard.nextInt(10));
+            sb.append(1 + ALEA.nextInt(9));               // pas de 0 au debut
+            for (int i = 1; i < 14; i++) sb.append(ALEA.nextInt(10));
             numero = sb.toString();
         } while (dao.existe(numero));
         return numero;
     }
 
-    // connexion
+    /** Regles du mdp : 12 caracteres min, 1 majuscule, 1 chiffre, 1 caractere special. */
+    static void verifierMotDePasse(String mdp) throws BanqueException {
+        if (mdp == null || mdp.length() < 12)
+            throw new BanqueException("Le mot de passe doit contenir au moins 12 caractères.");
+        if (mdp.length() > 128)
+            throw new BanqueException("Le mot de passe est trop long (128 caractères maximum).");
+        if (!mdp.matches(".*[A-Z].*"))
+            throw new BanqueException("Le mot de passe doit contenir au moins une majuscule.");
+        if (!mdp.matches(".*[0-9].*"))
+            throw new BanqueException("Le mot de passe doit contenir au moins un chiffre.");
+        if (!mdp.matches(".*[^A-Za-z0-9].*"))
+            throw new BanqueException("Le mot de passe doit contenir au moins un caractère spécial (@, #, !, ?...).");
+    }
+
+    // connexion / deconnexion
 
     @Override
-    public synchronized Compte connexion(String numero, String motDePasse) throws BanqueException {
+    public synchronized String connexion(String numero, String motDePasse) throws BanqueException {
+        limiter("connexion:" + machine(), CONNEXIONS_PAR_MINUTE,
+                "Trop de tentatives depuis cet ordinateur. Réessayez dans une minute.");
         numero = nettoyer(numero);
         Long fin = bloqueJusqua.get(numero);
         if (fin != null && fin > System.currentTimeMillis())
@@ -128,15 +203,18 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
 
         try {
             String attendu = dao.motDePasse(numero);
-            if (attendu != null && attendu.equals(hacher(motDePasse))) {
+            if (verifier(motDePasse, attendu)) {
                 erreurs.remove(numero);
                 bloqueJusqua.remove(numero);
-                return dao.trouver(numero);
+                journal("connexion reussie " + masquer(numero));
+                return ouvrirSession(numero, false);
             }
             int nb = erreurs.getOrDefault(numero, 0) + 1;
+            journal("connexion refusee " + masquer(numero) + " (essai " + nb + ")");
             if (nb >= ESSAIS_MAX) {
                 erreurs.remove(numero);
-                bloqueJusqua.put(numero, System.currentTimeMillis() + 5 * 60 * 1000);
+                bloqueJusqua.put(numero, System.currentTimeMillis() + BLOCAGE);
+                journal("compte bloque 5 min " + masquer(numero));
                 throw new BanqueException("Trop d'erreurs : ce compte est bloqué pendant 5 minutes.");
             }
             erreurs.put(numero, nb);
@@ -148,18 +226,63 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
         }
     }
 
+    @Override
+    public synchronized void deconnexion(String jeton) {
+        if (jeton != null && sessions.remove(jeton) != null) journal("deconnexion");
+    }
+
+    /** Nouveau jeton aleatoire (32 octets). L'ancienne session du meme cpt est fermee. */
+    private String ouvrirSession(String numero, boolean banquier) {
+        sessions.values().removeIf(s -> s.numero.equals(numero) && s.banquier == banquier);
+        byte[] octets = new byte[32];
+        ALEA.nextBytes(octets);
+        String jeton = Base64.getUrlEncoder().withoutPadding().encodeToString(octets);
+        sessions.put(jeton, new Session(numero, banquier));
+        return jeton;
+    }
+
+    /** Retrouve la session du jeton, ou refuse si le jeton est faux ou trop vieux. */
+    private Session session(String jeton) throws BanqueException {
+        Session s = jeton == null ? null : sessions.get(jeton);
+        long maintenant = System.currentTimeMillis();
+        if (s != null && maintenant - s.derniereAction > DUREE_SESSION) {
+            sessions.remove(jeton);
+            s = null;
+        }
+        if (s == null) {
+            journal("acces refuse : jeton invalide ou expire");
+            throw new BanqueException("Votre session a expiré. Reconnectez-vous.");
+        }
+        s.derniereAction = maintenant;
+        return s;
+    }
+
+    /** Le cpt du clt connecte (jamais celui d'un autre). */
+    private Compte monCompte(String jeton) throws BanqueException {
+        Session s = session(jeton);
+        if (s.banquier) throw new BanqueException("Action réservée aux clients.");
+        return compte(s.numero);
+    }
+
+    private void verifierBanquier(String jeton) throws BanqueException {
+        if (!session(jeton).banquier) {
+            journal("acces refuse : action banquier demandee par un client");
+            throw new BanqueException("Action réservée au banquier.");
+        }
+    }
+
     // 2. consultation
 
     @Override
-    public synchronized Compte consulterCompte(String numero) throws BanqueException {
-        return compte(numero);
+    public synchronized Compte consulterCompte(String jeton) throws BanqueException {
+        return monCompte(jeton);
     }
 
     @Override
-    public synchronized List<Operation> historique(String numero) throws BanqueException {
-        compte(numero);
+    public synchronized List<Operation> historique(String jeton) throws BanqueException {
+        Compte c = monCompte(jeton);
         try {
-            return dao.historique(nettoyer(numero));
+            return dao.historique(c.numero);
         } catch (SQLException e) {
             throw erreurBase(e);
         }
@@ -168,9 +291,9 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     // 3. versement / retrait
 
     @Override
-    public synchronized double verser(String numero, double montant) throws BanqueException {
+    public synchronized double verser(String jeton, double montant) throws BanqueException {
+        Compte c = monCompte(jeton);
         verifierMontant(montant);
-        Compte c = compte(numero);
         double solde = c.solde + montant;
         try {
             dao.mouvement(c.numero, montant, solde, "VERSEMENT", "Versement");
@@ -181,9 +304,9 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     }
 
     @Override
-    public synchronized double retirer(String numero, double montant) throws BanqueException {
+    public synchronized double retirer(String jeton, double montant) throws BanqueException {
+        Compte c = monCompte(jeton);
         verifierMontant(montant);
-        Compte c = compte(numero);
         if (c.carteBloquee) throw new BanqueException("Votre carte est bloquée : retrait impossible.");
         if (montant > c.solde)
             throw new BanqueException("Solde insuffisant. Vous avez " + Format.argent(c.solde) + ".");
@@ -199,14 +322,16 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     // 4. virement
 
     @Override
-    public synchronized String nomDuTitulaire(String numero) throws BanqueException {
+    public synchronized String nomDuTitulaire(String jeton, String numero) throws BanqueException {
+        Session s = session(jeton);
+        limiter("recherche:" + s.numero, 20, "Trop de recherches. Réessayez dans une minute.");
         return compte(numero).nomComplet();
     }
 
     @Override
-    public synchronized double virement(String source, String destination, double montant) throws BanqueException {
+    public synchronized double virement(String jeton, String destination, double montant) throws BanqueException {
+        Compte src = monCompte(jeton);
         verifierMontant(montant);
-        Compte src = compte(source);
         Compte dst = compte(destination);
         if (src.numero.equals(dst.numero))
             throw new BanqueException("Vous ne pouvez pas faire un virement vers votre propre compte.");
@@ -221,54 +346,62 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
         return src.solde - montant;
     }
 
-    // 5. taux de change
+    // 5. taux de change (pas secret : pas besoin de jeton)
 
     @Override
     public Map<String, Double> tauxDeChange() throws RemoteException {
         try {
             return dao.tauxDeChange();
         } catch (SQLException e) {
-            throw new RemoteException("Base de données inaccessible", e);
+            erreurBase(e);
+            throw new RemoteException("Base de données inaccessible");
         }
     }
 
     // 6. credit
 
     /** Nb d'ech = (70 - age) x 12 mois, au max 360. 0 si le clt a 70 ans ou plus. */
-    @Override
-    public synchronized int nombreEcheances(String numero) throws BanqueException {
-        int age = compte(numero).getAge();
+    private static int nombreEcheances(Compte c) {
+        int age = c.getAge();
         if (age >= AGE_MAX_CREDIT) return 0;
         return Math.min((AGE_FIN_CREDIT - age) * 12, ECHEANCES_MAX);
     }
 
     /** Credit max = 30 % du salaire x nb d'ech. */
+    private static double creditMaximum(Compte c) {
+        return PART_DU_SALAIRE * c.salaire * nombreEcheances(c);
+    }
+
     @Override
-    public synchronized double creditMaximum(String numero) throws BanqueException {
-        Compte c = compte(numero);
-        return PART_DU_SALAIRE * c.salaire * nombreEcheances(numero);
+    public synchronized int nombreEcheances(String jeton) throws BanqueException {
+        return nombreEcheances(monCompte(jeton));
+    }
+
+    @Override
+    public synchronized double creditMaximum(String jeton) throws BanqueException {
+        return creditMaximum(monCompte(jeton));
     }
 
     /** Fonction booleenne : vrai si la banque accorde ce mtt. */
     @Override
-    public synchronized boolean creditAccorde(String numero, double montant) throws BanqueException {
-        return montant > 0 && montant <= creditMaximum(numero);
+    public synchronized boolean creditAccorde(String jeton, double montant) throws BanqueException {
+        return montant > 0 && montant <= creditMaximum(monCompte(jeton));
     }
 
     @Override
-    public synchronized Credit accepterCredit(String numero, double montant) throws BanqueException {
-        Compte c = compte(numero);
+    public synchronized Credit accepterCredit(String jeton, double montant) throws BanqueException {
+        Compte c = monCompte(jeton);
         if (c.getAge() >= AGE_MAX_CREDIT)
             throw new BanqueException("Crédit refusé : il faut avoir moins de " + AGE_MAX_CREDIT + " ans.");
-        if (creditEnCours(numero) != null)
+        if (creditEnCours(jeton) != null)
             throw new BanqueException("Vous avez déjà un crédit en cours.");
-        if (!creditAccorde(numero, montant))
+        if (!creditAccorde(jeton, montant))
             throw new BanqueException("Crédit refusé. Le maximum que vous pouvez emprunter est "
-                    + Format.argent(creditMaximum(numero)) + ".");
+                    + Format.argent(creditMaximum(c)) + ".");
 
         Credit cr = new Credit();
         cr.montant = montant;
-        cr.nbEcheances = nombreEcheances(numero);
+        cr.nbEcheances = nombreEcheances(c);
         cr.mensualite = mensualite(montant, cr.nbEcheances);
         cr.echeancesRestantes = cr.nbEcheances;
         cr.resteAPayer = montant;
@@ -281,16 +414,16 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
         return cr;
     }
 
-    /** Montant d'une ech = mtt / nb d'ech (arrondi au centime inferieur). */
+    /** Mtt d'une ech = mtt / nb d'ech (arrondi au centime inferieur). */
     public static double mensualite(double montant, int nbEcheances) {
         return Math.floor(montant / nbEcheances * 100) / 100;
     }
 
     @Override
-    public synchronized Credit creditEnCours(String numero) throws BanqueException {
-        compte(numero);
+    public synchronized Credit creditEnCours(String jeton) throws BanqueException {
+        Compte c = monCompte(jeton);
         try {
-            return dao.trouverCredit(nettoyer(numero));
+            return dao.trouverCredit(c.numero);
         } catch (SQLException e) {
             throw erreurBase(e);
         }
@@ -298,9 +431,9 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
 
     /** Chaque paiement : une ech en moins et le reste a payer diminue. Renvoie null qd c'est fini. */
     @Override
-    public synchronized Credit payerEcheance(String numero) throws BanqueException {
-        Compte c = compte(numero);
-        Credit cr = creditEnCours(numero);
+    public synchronized Credit payerEcheance(String jeton) throws BanqueException {
+        Compte c = monCompte(jeton);
+        Credit cr = creditEnCours(jeton);
         if (cr == null) throw new BanqueException("Vous n'avez pas de crédit en cours.");
         // la derniere ech paye exactement ce qui reste (a cause des centimes)
         double paye = cr.echeancesRestantes == 1 ? cr.resteAPayer : Math.min(cr.mensualite, cr.resteAPayer);
@@ -320,45 +453,116 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     // 7. aide
 
     @Override
-    public synchronized void envoyerMessage(String numero, String auteur, String texte) throws BanqueException {
-        compte(numero);
-        if (texte == null || texte.trim().isEmpty()) throw new BanqueException("Le message est vide.");
-        if (texte.length() > 500) throw new BanqueException("Le message est trop long (500 caractères maximum).");
-        String qui = "BANQUE".equals(auteur) ? "BANQUE" : "CLIENT";
+    public synchronized void envoyerMessage(String jeton, String texte) throws BanqueException {
+        Compte c = monCompte(jeton);
         try {
-            dao.ajouterMessage(nettoyer(numero), qui, texte.trim());
+            dao.ajouterMessage(c.numero, "CLIENT", verifierTexte(texte));
         } catch (SQLException e) {
             throw erreurBase(e);
         }
     }
 
     @Override
-    public synchronized List<Message> messages(String numero) throws BanqueException {
-        compte(numero);
+    public synchronized List<Message> messages(String jeton) throws BanqueException {
+        Compte c = monCompte(jeton);
         try {
-            return dao.messages(nettoyer(numero));
+            return dao.messages(c.numero);
         } catch (SQLException e) {
             throw erreurBase(e);
         }
     }
 
+    /** Le clt peut slt bloquer SA carte. Seul le banquier peut la debloquer. */
     @Override
-    public synchronized List<Message> tousLesMessages() throws RemoteException {
+    public synchronized void bloquerCarte(String jeton) throws BanqueException {
+        Compte c = monCompte(jeton);
+        try {
+            dao.bloquerCarte(c.numero, true);
+            dao.ajouterMessage(c.numero, "BANQUE", "Votre carte a été bloquée. Contactez-nous pour la débloquer.");
+            journal("carte bloquee par le client " + masquer(c.numero));
+        } catch (SQLException e) {
+            throw erreurBase(e);
+        }
+    }
+
+    // 8. banquier
+
+    @Override
+    public synchronized String connexionBanquier(String identifiant, String motDePasse) throws BanqueException {
+        limiter("connexion:" + machine(), CONNEXIONS_PAR_MINUTE,
+                "Trop de tentatives depuis cet ordinateur. Réessayez dans une minute.");
+        String id = identifiant == null ? "" : identifiant.trim();
+        String cle = "banquier:" + id;
+        Long fin = bloqueJusqua.get(cle);
+        if (fin != null && fin > System.currentTimeMillis())
+            throw new BanqueException("Trop d'erreurs : connexion bloquée pendant 5 minutes.");
+        try {
+            if (verifier(motDePasse, dao.motDePasseBanquier(id))) {
+                erreurs.remove(cle);
+                journal("connexion banquier reussie (" + id + ")");
+                return ouvrirSession(id, true);
+            }
+        } catch (SQLException e) {
+            throw erreurBase(e);
+        }
+        int nb = erreurs.getOrDefault(cle, 0) + 1;
+        journal("connexion banquier refusee (essai " + nb + ")");
+        if (nb >= ESSAIS_MAX) {
+            erreurs.remove(cle);
+            bloqueJusqua.put(cle, System.currentTimeMillis() + BLOCAGE);
+        } else {
+            erreurs.put(cle, nb);
+        }
+        throw new BanqueException("Identifiant ou mot de passe incorrect.");
+    }
+
+    @Override
+    public synchronized List<Message> tousLesMessages(String jetonBanquier) throws BanqueException {
+        verifierBanquier(jetonBanquier);
         try {
             return dao.messages(null);
         } catch (SQLException e) {
-            throw new RemoteException("Base de données inaccessible", e);
+            throw erreurBase(e);
         }
     }
 
     @Override
-    public synchronized void bloquerCarte(String numero, boolean bloquee) throws BanqueException {
+    public synchronized Compte compteClient(String jetonBanquier, String numero) throws BanqueException {
+        verifierBanquier(jetonBanquier);
+        return compte(numero);
+    }
+
+    @Override
+    public synchronized List<Message> messagesClient(String jetonBanquier, String numero) throws BanqueException {
+        verifierBanquier(jetonBanquier);
+        try {
+            return dao.messages(compte(numero).numero);
+        } catch (SQLException e) {
+            throw erreurBase(e);
+        }
+    }
+
+    @Override
+    public synchronized void repondre(String jetonBanquier, String numero, String texte) throws BanqueException {
+        verifierBanquier(jetonBanquier);
+        Compte c = compte(numero);
+        try {
+            dao.ajouterMessage(c.numero, "BANQUE", verifierTexte(texte));
+        } catch (SQLException e) {
+            throw erreurBase(e);
+        }
+    }
+
+    @Override
+    public synchronized void changerCarte(String jetonBanquier, String numero, boolean bloquee) throws BanqueException {
+        verifierBanquier(jetonBanquier);
         Compte c = compte(numero);
         try {
             dao.bloquerCarte(c.numero, bloquee);
             dao.ajouterMessage(c.numero, "BANQUE", bloquee
-                    ? "Votre carte a été bloquée. Contactez-nous pour la débloquer."
+                    ? "Votre carte a été bloquée par votre banquier."
                     : "Votre carte a été débloquée par votre banquier.");
+            journal("carte " + (bloquee ? "bloquee" : "debloquee") + " par le banquier " + masquer(c.numero));
         } catch (SQLException e) {
             throw erreurBase(e);
         }
@@ -369,7 +573,7 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     private Compte compte(String numero) throws BanqueException {
         try {
             Compte c = dao.trouver(nettoyer(numero));
-            if (c == null) throw new BanqueException("Aucun compte ne porte le numéro " + numero + ".");
+            if (c == null) throw new BanqueException("Aucun compte ne porte ce numéro.");
             return c;
         } catch (SQLException e) {
             throw erreurBase(e);
@@ -380,27 +584,109 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
         return numero == null ? "" : numero.replaceAll("\\s", "");
     }
 
+    private static String verifierNom(String s, String quoi) throws BanqueException {
+        s = s == null ? "" : s.trim();
+        // lettres, espaces, tirets et apostrophes slt (pas de code HTML ds le nom)
+        if (!s.matches("[\\p{L}][\\p{L} '\\-]{0,49}"))
+            throw new BanqueException(quoi + " ne doit contenir que des lettres (50 maximum).");
+        return s;
+    }
+
+    private static String verifierTexte(String texte) throws BanqueException {
+        if (texte == null || texte.trim().isEmpty()) throw new BanqueException("Le message est vide.");
+        if (texte.length() > 500) throw new BanqueException("Le message est trop long (500 caractères maximum).");
+        return texte.trim();
+    }
+
     private static void verifierMontant(double montant) throws BanqueException {
-        if (Double.isNaN(montant) || montant <= 0) throw new BanqueException("Le montant doit être positif.");
+        if (!Double.isFinite(montant) || montant <= 0) throw new BanqueException("Le montant doit être positif.");
         if (montant > 100_000_000) throw new BanqueException("Montant trop élevé.");
     }
 
+    /** Limite de reqs : au plus "max" appels par minute pr une meme cle. */
+    private void limiter(String cle, int max, String message) throws BanqueException {
+        long maintenant = System.currentTimeMillis();
+        long[] c = compteurs.get(cle);
+        if (c == null || maintenant - c[0] > 60_000) {
+            c = new long[]{maintenant, 0};
+            compteurs.put(cle, c);
+        }
+        if (++c[1] > max) {
+            journal("limite depassee : " + cle.substring(0, cle.indexOf(':')));
+            throw new BanqueException(message);
+        }
+    }
+
+    /** Adresse de l'ordinateur qui appelle (ou "local" si l'appel ne vient pas du reseau). */
+    private static String machine() {
+        try {
+            return RemoteServer.getClientHost();
+        } catch (ServerNotActiveException e) {
+            return "local";
+        }
+    }
+
     private static BanqueException erreurBase(SQLException e) {
-        System.out.println("Erreur MySQL : " + e.getMessage());
+        journal("erreur MySQL : " + e.getMessage());
         return new BanqueException("Problème avec la base de données. Vérifiez que WAMP est démarré.");
     }
 
-    /** Empreinte SHA-256 du mdp : on ne stocke jamais le mdp en clair. */
+    /** Journal de securite : jamais de mdp ni de jeton dedans. */
+    static void journal(String evenement) {
+        System.out.println("[SECURITE " + LocalDateTime.now().withNano(0) + "] " + evenement);
+    }
+
+    /** On ne montre que le debut et la fin du num ds le journal. */
+    private static String masquer(String numero) {
+        return numero.length() < 8 ? "***" : numero.substring(0, 4) + "******" + numero.substring(numero.length() - 4);
+    }
+
+    // mdp : PBKDF2 avc un sel
+
+    /**
+     * Empreinte du mdp avc un sel : 16 octets au hasard, differents pr chaque clt.
+     * Deux clts avc le meme mdp ont donc deux empreintes differentes.
+     * Format stocke ds la BDD : "iterations:sel:empreinte" (sel et empreinte en hexadecimal).
+     */
     static String hacher(String motDePasse) {
+        byte[] sel = new byte[16];
+        ALEA.nextBytes(sel);
+        return ITERATIONS + ":" + hex(sel) + ":" + hex(pbkdf2(motDePasse, sel, ITERATIONS));
+    }
+
+    /** Recalcule l'empreinte avc le meme sel et compare. */
+    static boolean verifier(String motDePasse, String stocke) {
+        if (stocke == null) {
+            hacher(motDePasse == null ? "" : motDePasse);   // meme temps de calcul que si le cpt existait
+            return false;
+        }
+        String[] p = stocke.split(":");
+        if (p.length != 3) return false;
+        byte[] attendu = deHex(p[2]);
+        byte[] calcule = pbkdf2(motDePasse, deHex(p[1]), Integer.parseInt(p[0]));
+        return MessageDigest.isEqual(attendu, calcule);    // comparaison en temps constant
+    }
+
+    private static byte[] pbkdf2(String motDePasse, byte[] sel, int iterations) {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] h = md.digest((motDePasse == null ? "" : motDePasse).getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : h) sb.append(String.format("%02x", b));
-            return sb.toString();
-        } catch (NoSuchAlgorithmException e) {
+            char[] mdp = (motDePasse == null ? "" : motDePasse).toCharArray();
+            PBEKeySpec spec = new PBEKeySpec(mdp, sel, iterations, 256);
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+        } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static String hex(byte[] octets) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : octets) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static byte[] deHex(String s) {
+        byte[] r = new byte[s.length() / 2];
+        for (int i = 0; i < r.length; i++) r[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
+        return r;
     }
 }
 
@@ -410,10 +696,16 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
  */
 class BanqueDAO {
 
-    // WAMP : MySQL sur le port 3306, user root sans mdp
-    private static final String URL = "jdbc:mysql://localhost:3306/ebanking?serverTimezone=UTC";
-    private static final String USER = "root";
-    private static final String PASSWORD = "";
+    // Les acces a la BDD sont lus ds les variables d'environnement (pas de mdp ecrit ds le code).
+    // Sans variable : WAMP par defaut (MySQL sur le port 3306, user root sans mdp).
+    private static final String URL = config("EBANKING_DB_URL", "jdbc:mysql://localhost:3306/ebanking?serverTimezone=UTC");
+    private static final String USER = config("EBANKING_DB_USER", "root");
+    private static final String PASSWORD = config("EBANKING_DB_PASSWORD", "");
+
+    private static String config(String nom, String parDefaut) {
+        String v = System.getenv(nom);
+        return v == null ? parDefaut : v;
+    }
 
     private Connection connexion() throws SQLException {
         return DriverManager.getConnection(URL, USER, PASSWORD);
@@ -457,6 +749,16 @@ class BanqueDAO {
         try (Connection c = connexion();
              PreparedStatement ps = c.prepareStatement("SELECT mot_de_passe FROM compte WHERE numero = ?")) {
             ps.setString(1, numero);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    public String motDePasseBanquier(String identifiant) throws SQLException {
+        try (Connection c = connexion();
+             PreparedStatement ps = c.prepareStatement("SELECT mot_de_passe FROM banquier WHERE identifiant = ?")) {
+            ps.setString(1, identifiant);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getString(1) : null;
             }
