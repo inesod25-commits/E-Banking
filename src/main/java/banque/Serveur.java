@@ -1,16 +1,21 @@
 package banque;
 
 import banque.Modeles.*;
+import java.io.InputStream;
 import java.io.ObjectInputFilter;
 import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.rmi.Naming;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
+import java.rmi.registry.Registry;
+import java.rmi.server.RMIClientSocketFactory;
 import java.rmi.server.RMIServerSocketFactory;
 import java.rmi.server.RemoteServer;
 import java.rmi.server.ServerNotActiveException;
 import java.rmi.server.UnicastRemoteObject;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
@@ -20,12 +25,18 @@ import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import javax.crypto.SecretKeyFactory;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.rmi.ssl.SslRMIClientSocketFactory;
 import javax.crypto.spec.PBEKeySpec;
 
 /**
@@ -33,13 +44,13 @@ import javax.crypto.spec.PBEKeySpec;
  *  on cree l'objet distant
  *  on lance l'annuaire RMI (registry) sur le port 1099
  *  on y depose l'objet sous le nom "banque"
+ * Toutes les communications sont chiffrees (TLS 1.3, voir la classe Chiffrement).
  * A lancer en 1er (clic droit sur ce fichier > Run File).
  */
 public class Serveur {
 
-    /** Le srv n'accepte que les connexions venant de ce PC (localhost). */
-    static final RMIServerSocketFactory SEULEMENT_CE_PC =
-            port -> new ServerSocket(port, 50, InetAddress.getLoopbackAddress());
+    static final int PORT = 1099;
+    static final String NOM = "banque";
 
     /**
      * Filtre de deserialisation : RMI ne recree que les classes de Java et du projet.
@@ -50,19 +61,111 @@ public class Serveur {
             ObjectInputFilter.Config.setSerialFilter(ObjectInputFilter.Config.createFilter(
                     "maxdepth=20;maxrefs=10000;maxbytes=1000000;"
                             + "banque.**;java.lang.**;java.util.**;java.time.**;java.math.**;"
-                            + "java.rmi.**;sun.rmi.**;jdk.proxy*;com.sun.proxy.*;!*"));
+                            + "java.rmi.**;javax.rmi.ssl.*;sun.rmi.**;jdk.proxy*;com.sun.proxy.*;!*"));
+    }
+
+    /** Cree l'annuaire (chiffre) et y depose l'objet banque. */
+    static void demarrer(BanqueImpl banque) throws Exception {
+        Registry annuaire = LocateRegistry.createRegistry(PORT, Chiffrement.client(), Chiffrement.serveur());
+        annuaire.rebind(NOM, banque);
+    }
+
+    /** Cote clt : cherche l'objet banque ds l'annuaire (en passant par TLS). */
+    static BanqueInterface trouver() throws Exception {
+        Registry annuaire = LocateRegistry.getRegistry("localhost", PORT, Chiffrement.client());
+        return (BanqueInterface) annuaire.lookup(NOM);
     }
 
     public static void main(String[] args) {
         try {
             filtrerDeserialisation();
-            BanqueImpl banque = new BanqueImpl();
-            LocateRegistry.createRegistry(1099, null, SEULEMENT_CE_PC);
-            Naming.rebind("rmi://localhost:1099/banque", banque);
-            System.out.println("Serveur E-Banking prêt sur le port 1099.");
+            Chiffrement.preparer();
+            demarrer(new BanqueImpl());
+            System.out.println("Serveur E-Banking prêt sur le port 1099 (communications chiffrées TLS 1.3).");
         } catch (Exception e) {
             System.out.println("Impossible de démarrer le serveur : " + e.getMessage());
         }
+    }
+}
+
+/**
+ * Chiffrement des communications entre clt et srv (TLS 1.3).
+ * Au 1er lancement on cree, avc l'outil keytool fourni avc Java :
+ *  serveur.p12 : la cle privee + le certificat du srv (sert a chiffrer, reste secret)
+ *  client.p12  : slt le certificat, pr que le clt reconnaisse le vrai srv
+ * Les fichiers sont ranges ds le dossier .ebanking de l'user (pas ds le projet, pas sur GitHub).
+ */
+class Chiffrement {
+
+    static final Path DOSSIER = Paths.get(System.getProperty("user.home"), ".ebanking");
+    static final Path CLES_SERVEUR = DOSSIER.resolve("serveur.p12");
+    static final Path CONFIANCE_CLIENT = DOSSIER.resolve("client.p12");
+    private static final String MDP = "ebanking-tls";             // protege les fichiers de cles
+    private static final String[] PROTOCOLES = {"TLSv1.3"};
+    private static RMIServerSocketFactory fabriqueServeur;
+
+    /** Cree les cles si besoin et dit au clt quel certificat accepter. A appeler avant tout echange. */
+    static synchronized void preparer() throws Exception {
+        if (!Files.exists(CLES_SERVEUR) || !Files.exists(CONFIANCE_CLIENT)) creerCles();
+        System.setProperty("javax.net.ssl.trustStore", CONFIANCE_CLIENT.toString());
+        System.setProperty("javax.net.ssl.trustStorePassword", MDP);
+        System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
+        System.setProperty("javax.rmi.ssl.client.enabledProtocols", "TLSv1.3");
+    }
+
+    private static void creerCles() throws Exception {
+        Files.createDirectories(DOSSIER);
+        Files.deleteIfExists(CLES_SERVEUR);
+        Files.deleteIfExists(CONFIANCE_CLIENT);
+        Path certificat = DOSSIER.resolve("serveur.crt");
+        keytool("-genkeypair", "-alias", "ebanking", "-keyalg", "EC", "-groupname", "secp256r1",
+                "-validity", "3650", "-dname", "CN=localhost, O=E-Banking",
+                "-ext", "SAN=dns:localhost,ip:127.0.0.1",
+                "-storetype", "PKCS12", "-keystore", CLES_SERVEUR.toString(), "-storepass", MDP);
+        keytool("-exportcert", "-alias", "ebanking", "-keystore", CLES_SERVEUR.toString(),
+                "-storepass", MDP, "-file", certificat.toString());
+        keytool("-importcert", "-noprompt", "-alias", "ebanking", "-file", certificat.toString(),
+                "-storetype", "PKCS12", "-keystore", CONFIANCE_CLIENT.toString(), "-storepass", MDP);
+        Files.deleteIfExists(certificat);
+        System.out.println("Certificat du serveur créé dans " + DOSSIER);
+    }
+
+    /** Lance keytool (ds le dossier bin de Java). */
+    private static void keytool(String... options) throws Exception {
+        String exe = System.getProperty("os.name").toLowerCase().contains("win") ? "keytool.exe" : "keytool";
+        List<String> commande = new ArrayList<>();
+        commande.add(Paths.get(System.getProperty("java.home"), "bin", exe).toString());
+        commande.addAll(Arrays.asList(options));
+        Process p = new ProcessBuilder(commande).redirectErrorStream(true).start();
+        String sortie = new String(p.getInputStream().readAllBytes());
+        if (p.waitFor() != 0) throw new IllegalStateException("keytool : " + sortie);
+    }
+
+    /** Cote srv : sockets TLS 1.3 qui n'ecoutent que sur ce PC (localhost). */
+    static synchronized RMIServerSocketFactory serveur() throws Exception {
+        if (fabriqueServeur == null) {
+            preparer();
+            KeyStore cles = KeyStore.getInstance("PKCS12");
+            try (InputStream in = Files.newInputStream(CLES_SERVEUR)) {
+                cles.load(in, MDP.toCharArray());
+            }
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(cles, MDP.toCharArray());
+            SSLContext contexte = SSLContext.getInstance("TLS");
+            contexte.init(kmf.getKeyManagers(), null, null);
+            SSLServerSocketFactory f = contexte.getServerSocketFactory();
+            fabriqueServeur = port -> {
+                SSLServerSocket s = (SSLServerSocket) f.createServerSocket(port, 50, InetAddress.getLoopbackAddress());
+                s.setEnabledProtocols(PROTOCOLES);
+                return s;
+            };
+        }
+        return fabriqueServeur;
+    }
+
+    /** Cote clt : sockets TLS (le clt n'accepte que le certificat de client.p12). */
+    static RMIClientSocketFactory client() {
+        return new SslRMIClientSocketFactory();
     }
 }
 
@@ -115,8 +218,16 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
     }
 
     public BanqueImpl(BanqueDAO dao) throws RemoteException {
-        super(0, null, Serveur.SEULEMENT_CE_PC);   // le srv n'ecoute que sur ce PC (localhost)
+        super(0, Chiffrement.client(), serveurTls());   // echanges chiffres, slt sur ce PC
         this.dao = dao;
+    }
+
+    private static RMIServerSocketFactory serveurTls() throws RemoteException {
+        try {
+            return Chiffrement.serveur();
+        } catch (Exception e) {
+            throw new RemoteException("Chiffrement impossible : " + e.getMessage());
+        }
     }
 
     // 1. creation de cpt
