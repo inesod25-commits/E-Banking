@@ -18,12 +18,13 @@ public class Client {
     private static final String ADRESSE = "rmi://localhost:1099/banque";
 
     public static void main(String[] args) {
+        Serveur.filtrerDeserialisation();   // on ne recree que des objets connus (voir Serveur.java)
         BanqueInterface banque;
         try {
             banque = (BanqueInterface) Naming.lookup(ADRESSE);
         } catch (Exception pasDeServeur) {
             try {
-                LocateRegistry.createRegistry(1099);
+                LocateRegistry.createRegistry(1099, null, Serveur.SEULEMENT_CE_PC);
                 Naming.rebind(ADRESSE, new BanqueImpl());
                 System.out.println("Serveur E-Banking prêt sur le port 1099");
                 banque = (BanqueInterface) Naming.lookup(ADRESSE);
