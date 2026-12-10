@@ -15,6 +15,7 @@ public class FenetreBanque extends JFrame {
 
     final BanqueInterface banque;
     final String numero;
+    final String jeton;     // donne par le srv a la connexion, envoye a chaque appel
     Compte compte;
 
     private final CardLayout cartes = new CardLayout();
@@ -36,12 +37,20 @@ public class FenetreBanque extends JFrame {
         public abstract void actualiser();
     }
 
-    public FenetreBanque(BanqueInterface banque, Compte compte) {
+    public FenetreBanque(BanqueInterface banque, String jeton, Compte compte) {
         super("E-Banking — " + compte.nomComplet());
         this.banque = banque;
+        this.jeton = jeton;
         this.numero = compte.numero;
         this.compte = compte;
         setDefaultCloseOperation(EXIT_ON_CLOSE);
+        // en fermant la fen, le jeton est supprime sur le srv
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                fermerSession();
+            }
+        });
         Rectangle ecran = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
         setSize(Math.min(1440, ecran.width), Math.min(900, ecran.height));   // 1440 x 900 si l'ecran est assez grand
         setMinimumSize(new Dimension(1100, 700));
@@ -128,10 +137,7 @@ public class FenetreBanque extends JFrame {
         Theme.cliquable(initiales, () -> {
             int ok = JOptionPane.showConfirmDialog(this, "Voulez-vous vous déconnecter ?", "E-Banking",
                     JOptionPane.YES_NO_OPTION);
-            if (ok == JOptionPane.YES_OPTION) {
-                dispose();
-                new FenetreConnexion(banque).setVisible(true);
-            }
+            if (ok == JOptionPane.YES_OPTION) retourConnexion();
         });
         droite.add(initiales);
         JPanel centreVertical = new JPanel(new GridBagLayout());
@@ -168,11 +174,29 @@ public class FenetreBanque extends JFrame {
     /** Relit le cpt sur le srv (le solde a peut-etre change). */
     public void recharger() {
         try {
-            compte = banque.consulterCompte(numero);
+            compte = banque.consulterCompte(jeton);
             nomClient.setText(compte.nomComplet());
+        } catch (BanqueException e) {
+            Theme.erreur(this, e);
+            if (e.getMessage().contains("session")) retourConnexion();   // jeton expire : on se reconnecte
         } catch (Exception e) {
             Theme.erreur(this, e);
         }
+    }
+
+    private void fermerSession() {
+        try {
+            banque.deconnexion(jeton);
+        } catch (Exception ignore) {
+            // le srv est peut-etre deja arrete
+        }
+    }
+
+    /** Deconnexion : le jeton ne marche plus, on revient a l'ecran de connexion. */
+    void retourConnexion() {
+        fermerSession();
+        dispose();
+        new FenetreConnexion(banque).setVisible(true);
     }
 
     /** Apres une op : on recharge le cpt et on redessine la page affichee. */
