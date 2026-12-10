@@ -17,16 +17,28 @@ import java.util.Set;
 public class Banquier extends JFrame {
 
     private final BanqueInterface banque;
+    private final String jeton;     // jeton du banquier, donne par le srv
     private final DefaultListModel<String> clients = new DefaultListModel<>();
     private final JList<String> liste = new JList<>(clients);
     private final JTextArea fil = new JTextArea();
     private final JTextField reponse = Theme.champ();
     private final JLabel etatCarte = Theme.texte(" ", 14, Font.BOLD, Theme.TEXTE);
 
-    public Banquier(BanqueInterface banque) {
+    public Banquier(BanqueInterface banque, String jeton) {
         super("E-Banking — Espace banquier");
         this.banque = banque;
+        this.jeton = jeton;
         setDefaultCloseOperation(EXIT_ON_CLOSE);
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                try {
+                    banque.deconnexion(jeton);
+                } catch (Exception ignore) {
+                    // srv deja arrete
+                }
+            }
+        });
         setSize(1000, 640);
         setLocationRelativeTo(null);
 
@@ -90,7 +102,7 @@ public class Banquier extends JFrame {
         try {
             String choisi = liste.getSelectedValue();
             Set<String> numeros = new LinkedHashSet<>();
-            for (Message m : banque.tousLesMessages()) if (m.auteur.equals("CLIENT")) numeros.add(m.numero);
+            for (Message m : banque.tousLesMessages(jeton)) if (m.auteur.equals("CLIENT")) numeros.add(m.numero);
             clients.clear();
             for (String n : numeros) clients.addElement(n);
             if (choisi != null) liste.setSelectedValue(choisi, true);
@@ -108,8 +120,8 @@ public class Banquier extends JFrame {
             return;
         }
         try {
-            Compte c = banque.consulterCompte(n);
-            List<Message> msgs = banque.messages(n);
+            Compte c = banque.compteClient(jeton, n);
+            List<Message> msgs = banque.messagesClient(jeton, n);
             StringBuilder sb = new StringBuilder();
             sb.append(c.nomComplet()).append("  —  ").append(Format.numero(n)).append("\n\n");
             for (Message m : msgs) {
@@ -129,7 +141,7 @@ public class Banquier extends JFrame {
         String n = liste.getSelectedValue();
         if (n == null) return;
         try {
-            banque.envoyerMessage(n, "BANQUE", reponse.getText());
+            banque.repondre(jeton, n, reponse.getText());
             reponse.setText("");
             afficherClient();
         } catch (Exception e) {
@@ -141,7 +153,7 @@ public class Banquier extends JFrame {
         String n = liste.getSelectedValue();
         if (n == null) return;
         try {
-            banque.bloquerCarte(n, bloquee);
+            banque.changerCarte(jeton, n, bloquee);
             afficherClient();
         } catch (Exception e) {
             Theme.erreur(this, e);
@@ -149,13 +161,36 @@ public class Banquier extends JFrame {
     }
 
     public static void main(String[] args) {
+        Serveur.filtrerDeserialisation();
         SwingUtilities.invokeLater(() -> {
             Theme.appliquer();
+            BanqueInterface banque;
             try {
-                BanqueInterface banque = (BanqueInterface) Naming.lookup("rmi://localhost:1099/banque");
-                new Banquier(banque).setVisible(true);
+                banque = (BanqueInterface) Naming.lookup("rmi://localhost:1099/banque");
             } catch (Exception e) {
                 JOptionPane.showMessageDialog(null, "Le serveur ne répond pas. Lancez d'abord Serveur.java.");
+                return;
+            }
+            // le banquier se connecte avc son identifiant et son mdp
+            JTextField identifiant = Theme.champ();
+            JPasswordField mdp = Theme.champSecret();
+            JPanel form = new JPanel(new GridLayout(0, 1, 0, 6));
+            form.add(new JLabel("Identifiant"));
+            form.add(identifiant);
+            form.add(new JLabel("Mot de passe"));
+            form.add(mdp);
+            while (true) {
+                int ok = JOptionPane.showConfirmDialog(null, form, "Connexion banquier",
+                        JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+                if (ok != JOptionPane.OK_OPTION) System.exit(0);
+                try {
+                    String jeton = banque.connexionBanquier(identifiant.getText(), new String(mdp.getPassword()));
+                    new Banquier(banque, jeton).setVisible(true);
+                    return;
+                } catch (Exception e) {
+                    mdp.setText("");
+                    Theme.erreur(null, e);
+                }
             }
         });
     }
