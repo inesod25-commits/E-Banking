@@ -85,9 +85,10 @@ public class FenetreConnexion extends JFrame {
 
     private void seConnecter() {
         try {
-            Compte c = banque.connexion(numero.getText().trim(), new String(motDePasse.getPassword()));
+            String jeton = banque.connexion(numero.getText().trim(), new String(motDePasse.getPassword()));
             motDePasse.setText("");
-            new FenetreBanque(banque, c).setVisible(true);
+            Compte c = banque.consulterCompte(jeton);
+            new FenetreBanque(banque, jeton, c).setVisible(true);
             dispose();
         } catch (Exception ex) {
             Theme.erreur(this, ex);
@@ -131,10 +132,13 @@ public class FenetreConnexion extends JFrame {
         grille.add(Theme.avecLibelle("Salaire mensuel (DA)", salaire));
         grille.add(Theme.avecLibelle("Premier versement (DA)", depot));
         grille.add(new JLabel());
-        grille.add(Theme.avecLibelle("Mot de passe (6 caractères min.)", mdp1));
+        grille.add(Theme.avecLibelle("Mot de passe", mdp1));
         grille.add(Theme.avecLibelle("Confirmer le mot de passe", mdp2));
         grille.setMaximumSize(new Dimension(Integer.MAX_VALUE, 420));
         col.add(grille);
+        col.add(Theme.espace(8));
+        col.add(Theme.texte("12 caractères minimum, avec une majuscule, un chiffre et un caractère spécial (@ # !).",
+                12, Font.PLAIN, Theme.GRIS));
         col.add(Theme.espace(24));
 
         JPanel boutons = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
