@@ -1,6 +1,6 @@
 # E-Banking
 
-Banque en ligne en Java RMI, avec une interface graphique Swing (style « coffre-fort ») et une base MySQL sous WAMP.
+Banque en ligne en Java RMI, avec une interface graphique Swing et une base MySQL sous WAMP.
 
 ## Ce qu'il faut
 
