@@ -64,7 +64,7 @@ Vous pouvez lancer plusieurs clients en même temps.
 
 ## Sécurité
 
-- **Mot de passe** : 12 caractères minimum, avec au moins une majuscule, un chiffre et un caractère spécial. La règle est vérifiée par le serveur (`verifierMotDePasse`).
+- **Mot de passe** : 6 caractères minimum, avec au moins une majuscule et un caractère spécial. La règle est vérifiée par le serveur (`verifierMotDePasse`).
 - **Empreinte avec sel** : le mot de passe n'est jamais enregistré. On stocke `iterations:sel:empreinte`, calculé avec PBKDF2-HMAC-SHA256 (600 000 itérations) et un sel aléatoire différent pour chaque client. Deux clients avec le même mot de passe ont donc deux empreintes différentes.
 - **Jeton de session** : à la connexion, le serveur donne un jeton aléatoire de 32 octets. Toutes les actions envoient ce jeton, et le serveur retrouve lui-même le compte : un client ne peut agir que sur le sien. Le jeton expire après 30 minutes sans activité et disparaît à la déconnexion.
 - **Banquier** : il a son propre identifiant et mot de passe. Les actions du banquier (lire tous les messages, débloquer une carte) sont refusées aux clients.

@@ -176,16 +176,14 @@ class BanqueImpl extends UnicastRemoteObject implements BanqueInterface {
         return numero;
     }
 
-    /** Regles du mdp : 12 caracteres min, 1 majuscule, 1 chiffre, 1 caractere special. */
+    /** Regles du mdp : 6 caracteres min, 1 majuscule, 1 caractere special. */
     static void verifierMotDePasse(String mdp) throws BanqueException {
-        if (mdp == null || mdp.length() < 12)
-            throw new BanqueException("Le mot de passe doit contenir au moins 12 caractères.");
+        if (mdp == null || mdp.length() < 6)
+            throw new BanqueException("Le mot de passe doit contenir au moins 6 caractères.");
         if (mdp.length() > 128)
             throw new BanqueException("Le mot de passe est trop long (128 caractères maximum).");
         if (!mdp.matches(".*[A-Z].*"))
             throw new BanqueException("Le mot de passe doit contenir au moins une majuscule.");
-        if (!mdp.matches(".*[0-9].*"))
-            throw new BanqueException("Le mot de passe doit contenir au moins un chiffre.");
         if (!mdp.matches(".*[^A-Za-z0-9].*"))
             throw new BanqueException("Le mot de passe doit contenir au moins un caractère spécial (@, #, !, ?...).");
     }

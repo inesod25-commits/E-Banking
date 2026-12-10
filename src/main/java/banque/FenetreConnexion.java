@@ -137,7 +137,7 @@ public class FenetreConnexion extends JFrame {
         grille.setMaximumSize(new Dimension(Integer.MAX_VALUE, 420));
         col.add(grille);
         col.add(Theme.espace(8));
-        col.add(Theme.texte("12 caractères minimum, avec une majuscule, un chiffre et un caractère spécial (@ # !).",
+        col.add(Theme.texte("6 caractères minimum, avec au moins une majuscule et un caractère spécial (@ # ! ...).",
                 12, Font.PLAIN, Theme.GRIS));
         col.add(Theme.espace(24));
 
